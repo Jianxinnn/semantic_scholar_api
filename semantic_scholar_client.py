@@ -5,9 +5,13 @@ Semantic Scholar API 客户端
 import os
 import time
 import requests
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Iterator, Union
 from dotenv import load_dotenv
 import random
+import logging
+
+# 设置日志
+logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -80,10 +84,32 @@ class SemanticScholarClient:
         "paperCount", "citationCount", "hIndex"
     ]
     
-    # 速率限制：每秒最多 1 个请求
-    RATE_LIMIT_INTERVAL = 1.0  # 秒
+    # API 基础 URLs
+    RECOMMENDATIONS_URL = "https://api.semanticscholar.org/recommendations/v1"
+    DATASETS_URL = "https://api.semanticscholar.org/datasets/v1"
     
-    def __init__(self, api_key: Optional[str] = None):
+    # 速率限制配置
+    RATE_LIMIT_INTERVAL = 1.0  # 秒
+    MAX_RETRIES = 3  # 最大重试次数
+    RETRY_DELAY = 2.0  # 重试延迟基数（秒）
+    
+    # 出版类型常量
+    PUBLICATION_TYPES = [
+        "Review", "JournalArticle", "Conference", "Book", "BookSection",
+        "Dataset", "Patent", "ClinicalTrial", "Editorial", "LettersAndComments",
+        "News", "Study", "MetaAnalysis", "CaseReport"
+    ]
+    
+    # 研究领域常量
+    FIELDS_OF_STUDY = [
+        "Computer Science", "Medicine", "Biology", "Chemistry", "Physics",
+        "Mathematics", "Psychology", "Economics", "Engineering", "Environmental Science",
+        "Geography", "Geology", "History", "Art", "Business", "Political Science",
+        "Philosophy", "Sociology", "Materials Science", "Linguistics",
+        "Agricultural and Food Sciences", "Education", "Law"
+    ]
+    
+    def __init__(self, api_key: Optional[str] = None, timeout: int = 30):
         """
         初始化客户端
         
@@ -94,6 +120,7 @@ class SemanticScholarClient:
         if not self.api_key:
             raise ValueError("未找到 API 密钥，请设置 Semantic_Search_API_KEY 环境变量")
         
+        self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({
             "x-api-key": self.api_key,
@@ -102,36 +129,91 @@ class SemanticScholarClient:
         
         # 上次请求时间，用于速率限制
         self._last_request_time = 0.0
+        # 请求计数器
+        self._request_count = 0
     
     def _wait_for_rate_limit(self):
         """等待以满足速率限制"""
         elapsed = time.time() - self._last_request_time
-        # add random delay from 0.5-2 seconds to avoid strict rate limiting
-        random_delay = random.uniform(0.5, 2.0)
         if elapsed < self.RATE_LIMIT_INTERVAL:
-            sleep_time = self.RATE_LIMIT_INTERVAL - elapsed + random_delay
+            # 只在需要时添加随机延迟，避免过度等待
+            jitter = random.uniform(0.1, 0.5)
+            sleep_time = self.RATE_LIMIT_INTERVAL - elapsed + jitter
             time.sleep(sleep_time)
         self._last_request_time = time.time()
+        self._request_count += 1
     
     def _make_request(self, method: str, endpoint: str, params: Optional[Dict] = None, 
-                      data: Optional[Dict] = None) -> Dict[str, Any]:
-        """发送 API 请求（带速率限制，每秒最多 1 个请求）"""
-        url = f"{self.BASE_URL}{endpoint}"
+                      data: Optional[Dict] = None, base_url: Optional[str] = None,
+                      retry: bool = True) -> Dict[str, Any]:
+        """
+        发送 API 请求（带速率限制和重试机制）
         
-        # 速率限制
-        self._wait_for_rate_limit()
+        Args:
+            method: HTTP 方法
+            endpoint: API 端点路径
+            params: 查询参数
+            data: 请求体数据
+            base_url: 基础 URL（默认使用 BASE_URL）
+            retry: 是否启用重试
         
-        try:
-            response = self.session.request(method, url, params=params, json=data)
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.HTTPError as e:
-            print(f"HTTP 错误: {e}")
-            print(f"响应内容: {e.response.text if e.response else 'N/A'}")
-            raise
-        except requests.exceptions.RequestException as e:
-            print(f"请求错误: {e}")
-            raise
+        Returns:
+            API 响应的 JSON 数据
+        """
+        base = base_url or self.BASE_URL
+        url = f"{base}{endpoint}"
+        
+        last_exception = None
+        retries = self.MAX_RETRIES if retry else 1
+        
+        for attempt in range(retries):
+            # 速率限制
+            self._wait_for_rate_limit()
+            
+            try:
+                response = self.session.request(
+                    method, url, params=params, json=data, timeout=self.timeout
+                )
+                
+                # 处理 429 Too Many Requests
+                if response.status_code == 429:
+                    retry_after = int(response.headers.get('Retry-After', self.RETRY_DELAY * (attempt + 1)))
+                    logger.warning(f"速率限制，等待 {retry_after} 秒后重试...")
+                    time.sleep(retry_after)
+                    continue
+                
+                response.raise_for_status()
+                return response.json()
+                
+            except requests.exceptions.HTTPError as e:
+                last_exception = e
+                status_code = e.response.status_code if e.response else None
+                
+                # 4xx 错误（除了 429）不重试
+                if status_code and 400 <= status_code < 500 and status_code != 429:
+                    logger.error(f"HTTP 错误 {status_code}: {e.response.text if e.response else 'N/A'}")
+                    raise
+                
+                # 5xx 错误可以重试
+                if attempt < retries - 1:
+                    delay = self.RETRY_DELAY * (2 ** attempt) + random.uniform(0, 1)
+                    logger.warning(f"请求失败，{delay:.1f} 秒后重试 (尝试 {attempt + 1}/{retries})")
+                    time.sleep(delay)
+                    
+            except requests.exceptions.Timeout as e:
+                last_exception = e
+                if attempt < retries - 1:
+                    delay = self.RETRY_DELAY * (2 ** attempt)
+                    logger.warning(f"请求超时，{delay:.1f} 秒后重试 (尝试 {attempt + 1}/{retries})")
+                    time.sleep(delay)
+                    
+            except requests.exceptions.RequestException as e:
+                last_exception = e
+                logger.error(f"请求错误: {e}")
+                raise
+        
+        # 所有重试都失败
+        raise last_exception or Exception("请求失败")
     
     def get_paper_by_id(self, paper_id: str, fields: Optional[List[str]] = None) -> Dict[str, Any]:
         """
@@ -161,6 +243,45 @@ class SemanticScholarClient:
             论文详情字典
         """
         return self.get_paper_by_id(f"DOI:{doi}", fields)
+    
+    def get_paper_by_arxiv(self, arxiv_id: str, fields: Optional[List[str]] = None) -> Dict[str, Any]:
+        """
+        通过 ArXiv ID 获取论文详情
+        
+        Args:
+            arxiv_id: ArXiv ID，例如 "2106.15928"
+            fields: 需要返回的字段列表
+        
+        Returns:
+            论文详情字典
+        """
+        return self.get_paper_by_id(f"ARXIV:{arxiv_id}", fields)
+    
+    def get_paper_by_pubmed(self, pubmed_id: str, fields: Optional[List[str]] = None) -> Dict[str, Any]:
+        """
+        通过 PubMed ID 获取论文详情
+        
+        Args:
+            pubmed_id: PubMed ID，例如 "33692530"
+            fields: 需要返回的字段列表
+        
+        Returns:
+            论文详情字典
+        """
+        return self.get_paper_by_id(f"PMID:{pubmed_id}", fields)
+    
+    def get_paper_by_corpus_id(self, corpus_id: Union[str, int], fields: Optional[List[str]] = None) -> Dict[str, Any]:
+        """
+        通过 Corpus ID 获取论文详情
+        
+        Args:
+            corpus_id: Semantic Scholar Corpus ID
+            fields: 需要返回的字段列表
+        
+        Returns:
+            论文详情字典
+        """
+        return self.get_paper_by_id(f"CorpusId:{corpus_id}", fields)
     
     def search_papers(self, query: str, fields: Optional[List[str]] = None,
                       offset: int = 0, limit: int = 10,
@@ -432,71 +553,386 @@ class SemanticScholarClient:
         """
         return self.get_paper_by_id(paper_id, fields=self.ALL_PAPER_FIELDS)
     
+    # ==================== Bulk Search API ====================
+    
+    def search_papers_bulk(self, query: str, fields: Optional[List[str]] = None,
+                           year: Optional[str] = None,
+                           venue: Optional[str] = None,
+                           fields_of_study: Optional[List[str]] = None,
+                           open_access_pdf: Optional[bool] = None,
+                           min_citation_count: Optional[int] = None,
+                           publication_types: Optional[List[str]] = None,
+                           sort: Optional[str] = None,
+                           max_results: Optional[int] = None) -> Iterator[Dict[str, Any]]:
+        """
+        批量搜索论文（使用 token 分页，适合大量数据）
+        
+        Args:
+            query: 搜索关键词，支持高级语法：
+                   - "machine learning" 精确短语
+                   - +必须包含 -排除
+                   - | 或运算
+                   - * 前缀匹配
+                   - ~N 模糊匹配
+            fields: 需要返回的字段列表
+            year: 年份过滤，支持格式: "2019", "2016-2020", "2010-", "-2015"
+            venue: 期刊/会议过滤
+            fields_of_study: 研究领域过滤
+            open_access_pdf: 是否只返回开放获取的论文
+            min_citation_count: 最小引用数
+            publication_types: 出版类型过滤
+            sort: 排序方式，如 "citationCount:desc", "publicationDate:asc"
+            max_results: 最大返回数量（None 表示获取所有）
+        
+        Yields:
+            论文字典
+        """
+        fields = fields or self.DEFAULT_PAPER_FIELDS
+        
+        params = {
+            "query": query,
+            "fields": ",".join(fields),
+        }
+        
+        if year:
+            params["year"] = year
+        if venue:
+            params["venue"] = venue
+        if fields_of_study:
+            params["fieldsOfStudy"] = ",".join(fields_of_study)
+        if open_access_pdf is not None:
+            params["openAccessPdf"] = str(open_access_pdf).lower()
+        if min_citation_count is not None:
+            params["minCitationCount"] = min_citation_count
+        if publication_types:
+            params["publicationTypes"] = ",".join(publication_types)
+        if sort:
+            params["sort"] = sort
+        
+        retrieved = 0
+        token = None
+        
+        while True:
+            if token:
+                params["token"] = token
+            
+            response = self._make_request("GET", "/paper/search/bulk", params=params)
+            
+            data = response.get("data", [])
+            if not data:
+                break
+            
+            for paper in data:
+                yield paper
+                retrieved += 1
+                if max_results and retrieved >= max_results:
+                    return
+            
+            # 获取下一页的 token
+            token = response.get("token")
+            if not token:
+                break
+            
+            logger.info(f"已获取 {retrieved} 篇论文...")
+    
+    def search_papers_bulk_all(self, query: str, **kwargs) -> List[Dict[str, Any]]:
+        """
+        批量搜索并返回所有结果的列表
+        
+        Args:
+            query: 搜索关键词
+            **kwargs: 传递给 search_papers_bulk 的其他参数
+        
+        Returns:
+            论文列表
+        """
+        return list(self.search_papers_bulk(query, **kwargs))
+    
+    # ==================== 作者相关 API ====================
+    
+    def batch_get_authors(self, author_ids: List[str], fields: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """
+        批量获取作者详情
+        
+        Args:
+            author_ids: 作者 ID 列表（最多1000个）
+            fields: 需要返回的字段
+        
+        Returns:
+            作者详情列表
+        """
+        default_fields = ["authorId", "name", "affiliations", "paperCount", "citationCount", "hIndex"]
+        fields = fields or default_fields
+        params = {"fields": ",".join(fields)}
+        data = {"ids": author_ids[:1000]}  # API 限制最多1000个
+        return self._make_request("POST", "/author/batch", params=params, data=data)
+    
+    def get_author_papers(self, author_id: str, fields: Optional[List[str]] = None,
+                          offset: int = 0, limit: int = 100) -> Dict[str, Any]:
+        """
+        获取作者的论文列表
+        
+        Args:
+            author_id: 作者 ID
+            fields: 需要返回的论文字段
+            offset: 偏移量
+            limit: 返回数量（最大1000）
+        
+        Returns:
+            包含 data 和分页信息的字典
+        """
+        fields = fields or self.DEFAULT_PAPER_FIELDS
+        params = {
+            "fields": ",".join(fields),
+            "offset": offset,
+            "limit": min(limit, 1000)
+        }
+        return self._make_request("GET", f"/author/{author_id}/papers", params=params)
+    
+    def get_all_author_papers(self, author_id: str, fields: Optional[List[str]] = None,
+                               max_results: Optional[int] = None) -> Iterator[Dict[str, Any]]:
+        """
+        获取作者的所有论文（自动分页）
+        
+        Args:
+            author_id: 作者 ID
+            fields: 需要返回的论文字段
+            max_results: 最大返回数量
+        
+        Yields:
+            论文字典
+        """
+        offset = 0
+        limit = 500
+        retrieved = 0
+        
+        while True:
+            response = self.get_author_papers(author_id, fields=fields, offset=offset, limit=limit)
+            data = response.get("data", [])
+            
+            if not data:
+                break
+            
+            for paper in data:
+                yield paper
+                retrieved += 1
+                if max_results and retrieved >= max_results:
+                    return
+            
+            if len(data) < limit:
+                break
+            
+            offset += limit
+    
+    # ==================== 引用关系自动分页 ====================
+    
+    def get_all_citations(self, paper_id: str, fields: Optional[List[str]] = None,
+                          max_results: Optional[int] = None) -> Iterator[Dict[str, Any]]:
+        """
+        获取所有引用该论文的论文（自动分页）
+        
+        Args:
+            paper_id: 论文 ID
+            fields: 需要返回的字段
+            max_results: 最大返回数量
+        
+        Yields:
+            引用论文字典（包含 citingPaper 键）
+        """
+        offset = 0
+        limit = 500
+        retrieved = 0
+        
+        while True:
+            response = self.get_paper_citations(paper_id, fields=fields, offset=offset, limit=limit)
+            data = response.get("data", [])
+            
+            if not data:
+                break
+            
+            for citation in data:
+                yield citation
+                retrieved += 1
+                if max_results and retrieved >= max_results:
+                    return
+            
+            if len(data) < limit:
+                break
+            
+            offset += limit
+    
+    def get_all_references(self, paper_id: str, fields: Optional[List[str]] = None,
+                           max_results: Optional[int] = None) -> Iterator[Dict[str, Any]]:
+        """
+        获取该论文的所有参考文献（自动分页）
+        
+        Args:
+            paper_id: 论文 ID
+            fields: 需要返回的字段
+            max_results: 最大返回数量
+        
+        Yields:
+            参考文献字典（包含 citedPaper 键）
+        """
+        offset = 0
+        limit = 500
+        retrieved = 0
+        
+        while True:
+            response = self.get_paper_references(paper_id, fields=fields, offset=offset, limit=limit)
+            data = response.get("data", [])
+            
+            if not data:
+                break
+            
+            for reference in data:
+                yield reference
+                retrieved += 1
+                if max_results and retrieved >= max_results:
+                    return
+            
+            if len(data) < limit:
+                break
+            
+            offset += limit
+    
+    # ==================== 推荐 API ====================
+    
     def get_recommended_papers(self, paper_id: str, limit: int = 10, 
-                                fields: Optional[List[str]] = None) -> Dict[str, Any]:
+                                fields: Optional[List[str]] = None,
+                                from_pool: str = "recent") -> Dict[str, Any]:
         """
         获取基于单篇论文的推荐论文
         
         Args:
             paper_id: 论文 ID
-            limit: 返回数量
+            limit: 返回数量（最大500）
             fields: 需要返回的字段
+            from_pool: 推荐来源池，"recent" 或 "all-cs"
         
         Returns:
             推荐论文列表
         """
         fields = fields or self.DEFAULT_PAPER_FIELDS
-        # 使用 Recommendations API
-        url = f"https://api.semanticscholar.org/recommendations/v1/papers/forpaper/{paper_id}"
         params = {
             "fields": ",".join(fields),
-            "limit": limit
+            "limit": min(limit, 500),
+            "from": from_pool
         }
-        
-        # 速率限制
-        self._wait_for_rate_limit()
-        
-        try:
-            response = self.session.get(url, params=params)
-            response.raise_for_status()
-            return response.json()
-        except Exception as e:
-            print(f"获取推荐失败: {e}")
-            raise
+        return self._make_request(
+            "GET", f"/papers/forpaper/{paper_id}", 
+            params=params, 
+            base_url=self.RECOMMENDATIONS_URL
+        )
     
     def get_recommended_papers_from_list(self, positive_paper_ids: List[str], 
-                                          negative_paper_ids: List[str] = None,
-                                          limit: int = 10,
-                                          fields: Optional[List[str]] = None) -> Dict[str, Any]:
+                                          negative_paper_ids: Optional[List[str]] = None,
+                                          limit: int = 100,
+                                          fields: Optional[List[str]] = None,
+                                          from_pool: str = "recent") -> Dict[str, Any]:
         """
         基于多篇论文获取推荐（正向和负向）
         
         Args:
             positive_paper_ids: 正向参考论文 ID 列表（最多100个）
-            negative_paper_ids: 负向参考论文 ID 列表（可选）
-            limit: 返回数量
+            negative_paper_ids: 负向参考论文 ID 列表（可选，最多100个）
+            limit: 返回数量（最大500）
             fields: 需要返回的字段
+            from_pool: 推荐来源池，"recent" 或 "all-cs"
         
         Returns:
-            推荐论文列表
+            推荐论文列表，包含 recommendedPapers 键
         """
         fields = fields or self.DEFAULT_PAPER_FIELDS
-        url = "https://api.semanticscholar.org/recommendations/v1/papers/"
-        params = {"fields": ",".join(fields), "limit": limit}
+        params = {
+            "fields": ",".join(fields), 
+            "limit": min(limit, 500),
+            "from": from_pool
+        }
         data = {"positivePaperIds": positive_paper_ids[:100]}
         if negative_paper_ids:
             data["negativePaperIds"] = negative_paper_ids[:100]
         
-        # 速率限制
-        self._wait_for_rate_limit()
+        return self._make_request(
+            "POST", "/papers/", 
+            params=params, 
+            data=data,
+            base_url=self.RECOMMENDATIONS_URL
+        )
+    
+    # ==================== Datasets API ====================
+    
+    def get_dataset_releases(self) -> List[str]:
+        """
+        获取所有可用的数据集发布日期
         
-        try:
-            response = self.session.post(url, params=params, json=data)
-            response.raise_for_status()
-            return response.json()
-        except Exception as e:
-            print(f"获取推荐失败: {e}")
-            raise
+        Returns:
+            发布日期字符串列表
+        """
+        return self._make_request("GET", "/release/", base_url=self.DATASETS_URL)
+    
+    def get_dataset_release_info(self, release_id: str = "latest") -> Dict[str, Any]:
+        """
+        获取指定发布版本的数据集信息
+        
+        Args:
+            release_id: 发布日期（如 "2024-01-01"）或 "latest"
+        
+        Returns:
+            数据集信息字典
+        """
+        return self._make_request("GET", f"/release/{release_id}", base_url=self.DATASETS_URL)
+    
+    def get_dataset_download_links(self, dataset_name: str, release_id: str = "latest") -> Dict[str, Any]:
+        """
+        获取特定数据集的下载链接
+        
+        Args:
+            dataset_name: 数据集名称，如 "papers", "authors", "abstracts", "embeddings"
+            release_id: 发布日期或 "latest"
+        
+        Returns:
+            包含下载链接的字典
+        """
+        return self._make_request(
+            "GET", f"/release/{release_id}/dataset/{dataset_name}", 
+            base_url=self.DATASETS_URL
+        )
+    
+    # ==================== 辅助方法 ====================
+    
+    def get_request_count(self) -> int:
+        """获取已发送的请求数量"""
+        return self._request_count
+    
+    def compute_paper_similarity(self, paper_id1: str, paper_id2: str) -> float:
+        """
+        计算两篇论文的相似度（基于 SPECTER2 嵌入向量）
+        
+        Args:
+            paper_id1: 第一篇论文 ID
+            paper_id2: 第二篇论文 ID
+        
+        Returns:
+            余弦相似度 (0-1)
+        """
+        import numpy as np
+        
+        paper1 = self.get_paper_with_embedding(paper_id1)
+        paper2 = self.get_paper_with_embedding(paper_id2)
+        
+        emb1 = paper1.get("embedding", {}).get("vector")
+        emb2 = paper2.get("embedding", {}).get("vector")
+        
+        if not emb1 or not emb2:
+            raise ValueError("无法获取论文的嵌入向量")
+        
+        vec1 = np.array(emb1)
+        vec2 = np.array(emb2)
+        
+        # 计算余弦相似度
+        similarity = np.dot(vec1, vec2) / (np.linalg.norm(vec1) * np.linalg.norm(vec2))
+        return float(similarity)
 
 
 def format_paper(paper: Dict[str, Any], show_full: bool = False) -> str:
@@ -621,6 +1057,27 @@ def format_paper(paper: Dict[str, Any], show_full: bool = False) -> str:
     return "\n".join(lines)
 
 
+def format_author(author: Dict[str, Any]) -> str:
+    """格式化输出作者信息"""
+    lines = []
+    lines.append(f"👤 姓名: {author.get('name', 'N/A')}")
+    lines.append(f"🆔 Author ID: {author.get('authorId', 'N/A')}")
+    
+    affiliations = author.get('affiliations', [])
+    if affiliations:
+        lines.append(f"🏛️ 机构: {', '.join(affiliations)}")
+    
+    lines.append(f"📄 论文数: {author.get('paperCount', 'N/A')}")
+    lines.append(f"📊 引用数: {author.get('citationCount', 'N/A')}")
+    lines.append(f"📈 h-index: {author.get('hIndex', 'N/A')}")
+    
+    url = author.get('url')
+    if url:
+        lines.append(f"🔗 URL: {url}")
+    
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
     # 测试客户端
     client = SemanticScholarClient()
@@ -629,11 +1086,34 @@ if __name__ == "__main__":
     print("Semantic Scholar API 客户端测试")
     print("=" * 60)
     
-    # 测试关键词搜索
-    print("\n🔍 测试关键词搜索: 'machine learning'")
+    # 测试 1: 关键词搜索
+    print("\n🔍 测试 1: 关键词搜索 'machine learning'")
     results = client.search_papers("machine learning", limit=3)
     print(f"找到 {results.get('total', 0)} 篇论文，显示前 {len(results.get('data', []))} 篇:\n")
     
     for paper in results.get('data', []):
         print(format_paper(paper))
         print("-" * 40)
+    
+    # 测试 2: 通过 ArXiv ID 获取论文
+    print("\n🔍 测试 2: 通过 ArXiv ID 获取论文 (GPT-3)")
+    try:
+        paper = client.get_paper_by_arxiv("2005.14165")
+        print(format_paper(paper, show_full=True))
+    except Exception as e:
+        print(f"获取失败: {e}")
+    
+    # 测试 3: 批量搜索（带排序）
+    print("\n🔍 测试 3: 批量搜索 'transformer' (按引用数排序，前5篇)")
+    count = 0
+    for paper in client.search_papers_bulk("transformer", sort="citationCount:desc", max_results=5):
+        count += 1
+        print(f"\n[{count}] {paper.get('title', 'N/A')} - 引用: {paper.get('citationCount', 0)}")
+    
+    # 测试 4: 作者搜索
+    print("\n🔍 测试 4: 搜索作者 'Yann LeCun'")
+    author_results = client.search_authors("Yann LeCun", limit=1)
+    for author in author_results.get('data', []):
+        print(format_author(author))
+    
+    print(f"\n✅ 测试完成！共发送 {client.get_request_count()} 个 API 请求")
