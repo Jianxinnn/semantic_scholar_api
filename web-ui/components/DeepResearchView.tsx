@@ -14,19 +14,56 @@ interface DeepResearchViewProps {
 const DeepResearchView: React.FC<DeepResearchViewProps> = ({ query, state, onStop, lang }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
   const [showProcess, setShowProcess] = useState(true);
+  const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({});
 
-  // Auto-expand process when active, collapse when done (optional, but good UX)
+  // Group logs by agent
+  const groupedLogs = React.useMemo(() => {
+    const groups: { agentName: string; logs: typeof state.logs; status: string }[] = [];
+    let currentGroup: { agentName: string; logs: typeof state.logs; status: string } | null = null;
+
+    state.logs.forEach((log) => {
+      if (!currentGroup || currentGroup.agentName !== log.agentName) {
+        if (currentGroup) groups.push(currentGroup);
+        currentGroup = { agentName: log.agentName, logs: [log], status: log.status };
+      } else {
+        currentGroup.logs.push(log);
+        currentGroup.status = log.status; // Update status to latest
+      }
+    });
+    if (currentGroup) groups.push(currentGroup);
+    return groups;
+  }, [state.logs]);
+
+  // Auto-expand new agents
   useEffect(() => {
-    if (state.report && !state.isActive) {
-      setShowProcess(false);
+    if (groupedLogs.length > 0) {
+      const lastGroup = groupedLogs[groupedLogs.length - 1];
+      setExpandedAgents(prev => ({
+        ...prev,
+        [`${lastGroup.agentName}-${groupedLogs.length - 1}`]: true
+      }));
     }
-  }, [state.report, state.isActive]);
+  }, [groupedLogs.length]);
+
+  // Auto-scroll to bottom of logs
+  useEffect(() => {
+    if (showProcess && bottomRef.current) {
+      bottomRef.current.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [state.logs, showProcess]);
+
+  // Auto-expand process when active
+  useEffect(() => {
+    if (state.isActive) {
+      setShowProcess(true);
+    }
+  }, [state.isActive]);
 
   return (
     <div className="w-full max-w-[800px] mx-auto pb-20 animate-fade-in">
       
       {/* 1. AGENT PROCESS (Gemini "Thinking" Style) */}
-      <div className="mb-8 rounded-lg border border-notion-border bg-notion-sidebar overflow-hidden">
+      <div className={`mb-8 rounded-lg border border-notion-border bg-notion-sidebar overflow-hidden transition-all duration-300 ${state.isActive ? 'shadow-md' : ''}`}>
         <button 
           onClick={() => setShowProcess(!showProcess)}
           className="w-full flex items-center justify-between px-4 py-3 bg-notion-sidebar hover:bg-notion-hover transition-colors"
@@ -40,7 +77,7 @@ const DeepResearchView: React.FC<DeepResearchViewProps> = ({ query, state, onSto
             <span>
               {state.isActive 
                 ? (lang === 'en' ? 'Deep Research in progress...' : '深度研究进行中...') 
-                : (lang === 'en' ? 'Research Complete' : '研究已完成')}
+                : (lang === 'en' ? 'Research Process' : '研究过程')}
             </span>
           </div>
           {showProcess ? <ChevronDown size={16} className="text-notion-gray" /> : <ChevronRight size={16} className="text-notion-gray" />}
@@ -48,47 +85,70 @@ const DeepResearchView: React.FC<DeepResearchViewProps> = ({ query, state, onSto
 
         {showProcess && (
           <div className="px-4 pb-4 pt-1 border-t border-notion-border/50 bg-white">
-            <div className="space-y-3 mt-3">
-              {state.logs.map((log) => (
-                <div key={log.id} className="flex gap-3 text-sm animate-fade-in">
-                  <div className="mt-0.5 shrink-0">
-                    {log.status === AgentStatus.RUNNING ? (
-                      <div className="w-4 h-4 rounded-full border-2 border-notion-blue border-t-transparent animate-spin" />
-                    ) : log.status === AgentStatus.COMPLETED ? (
-                      <CheckCircle2 size={18} className="text-notion-green" />
-                    ) : (
-                      <div className="w-4 h-4 rounded-full border-2 border-notion-border" />
+            <div className="space-y-3 mt-3 max-h-[400px] overflow-y-auto pr-2 custom-scrollbar">
+              
+              {groupedLogs.map((group, idx) => {
+                const groupId = `${group.agentName}-${idx}`;
+                const isExpanded = expandedAgents[groupId];
+                
+                return (
+                  <div key={groupId} className="border border-notion-border rounded-md overflow-hidden">
+                    <button 
+                      onClick={() => setExpandedAgents(prev => ({ ...prev, [groupId]: !prev[groupId] }))}
+                      className="w-full flex items-center justify-between px-3 py-2 bg-notion-sidebar/50 hover:bg-notion-sidebar transition-colors text-xs font-medium text-notion-text"
+                    >
+                      <div className="flex items-center gap-2">
+                        {group.status === AgentStatus.RUNNING ? (
+                          <div className="w-3 h-3 rounded-full border-2 border-notion-blue border-t-transparent animate-spin" />
+                        ) : (
+                          <CheckCircle2 size={14} className="text-notion-green" />
+                        )}
+                        <span>{group.agentName}</span>
+                      </div>
+                      {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    </button>
+                    
+                    {isExpanded && (
+                      <div className="px-3 py-2 bg-white space-y-2">
+                        {group.logs.map((log) => (
+                          <div key={log.id} className="text-sm text-notion-text pl-5 relative">
+                            <div className="absolute left-1.5 top-2 w-1.5 h-1.5 rounded-full bg-notion-border" />
+                            {log.message}
+                          </div>
+                        ))}
+                      </div>
                     )}
                   </div>
-                  <div>
-                    <div className="text-notion-text font-medium">{log.message}</div>
-                    <div className="text-xs text-notion-lightText mt-0.5 font-mono bg-notion-sidebar inline-block px-1 rounded">
-                       {log.agentName}
-                    </div>
-                  </div>
-                </div>
-              ))}
-              {state.isActive && <div ref={bottomRef} className="h-2" />}
+                );
+              })}
+
+              {state.isActive && (
+                 <div className="flex gap-3 text-sm animate-pulse opacity-60 px-2">
+                    <div className="w-4 h-4 rounded-full border-2 border-notion-border" />
+                    <div className="h-4 bg-notion-sidebar rounded w-1/2" />
+                 </div>
+              )}
+              <div ref={bottomRef} />
             </div>
           </div>
         )}
       </div>
 
       {/* 2. REPORT (Notion Document Style) */}
-      <div className="min-h-[500px] bg-white rounded-xl shadow-sm border border-notion-border p-8 md:p-12">
-        {/* Document Header */}
-        <div className="mb-8 pb-6 border-b border-notion-border">
-          <div className="flex items-center gap-2 text-notion-lightText text-sm mb-4">
-             <FileText size={16} />
-             <span className="uppercase tracking-wide text-xs font-semibold">Generated Report</span>
+      {!state.isActive && state.report && (
+        <div className="min-h-[500px] bg-white rounded-xl shadow-sm border border-notion-border p-8 md:p-12 animate-fade-in-up">
+          {/* Document Header */}
+          <div className="mb-8 pb-6 border-b border-notion-border">
+            <div className="flex items-center gap-2 text-notion-lightText text-sm mb-4">
+               <FileText size={16} />
+               <span className="uppercase tracking-wide text-xs font-semibold">Generated Report</span>
+            </div>
+            <h1 className="text-3xl md:text-4xl font-serif font-bold text-notion-text leading-tight">
+              {query}
+            </h1>
           </div>
-          <h1 className="text-3xl md:text-4xl font-serif font-bold text-notion-text leading-tight">
-            {query}
-          </h1>
-        </div>
 
-        {/* Content */}
-        {state.report ? (
+          {/* Content */}
            <article className="prose prose-lg prose-gray max-w-none">
              <ReactMarkdown 
                components={{
@@ -104,22 +164,16 @@ const DeepResearchView: React.FC<DeepResearchViewProps> = ({ query, state, onSto
                {state.report}
              </ReactMarkdown>
            </article>
-        ) : (
-          <div className="space-y-6 opacity-40 select-none">
-             <div className="h-4 bg-notion-gray rounded w-full animate-pulse" />
-             <div className="h-4 bg-notion-gray rounded w-5/6 animate-pulse" />
-             <div className="h-4 bg-notion-gray rounded w-4/6 animate-pulse" />
-             <div className="h-32 bg-notion-sidebar rounded w-full animate-pulse mt-8" />
-          </div>
-        )}
-      </div>
+        </div>
+      )}
       
       {state.isActive && (
-        <div className="fixed bottom-8 left-1/2 -translate-x-1/2">
+        <div className="fixed bottom-8 left-1/2 -translate-x-1/2 z-50">
            <button 
              onClick={onStop} 
-             className="shadow-lg bg-white border border-notion-border text-notion-red px-6 py-2 rounded-full text-sm font-medium hover:bg-notion-hover transition-colors"
+             className="shadow-lg bg-white border border-notion-border text-notion-red px-6 py-2 rounded-full text-sm font-medium hover:bg-notion-hover transition-colors flex items-center gap-2"
            >
+             <div className="w-2 h-2 bg-notion-red rounded-sm" />
              Stop Generation
            </button>
         </div>

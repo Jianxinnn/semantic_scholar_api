@@ -29,12 +29,15 @@ function App() {
   // Pagination state
   const [currentPage, setCurrentPage] = useState(1);
   
-  // Filter state
+    // Filter state
   const [filters, setFilters] = useState<SearchFilters>({});
   
   // Related papers view state
   const [relatedPaperId, setRelatedPaperId] = useState<string>('');
   const [relatedType, setRelatedType] = useState<'recommendations' | 'references' | 'citations'>('recommendations');
+
+  // Abort controller for cancelling requests
+  const abortControllerRef = React.useRef<AbortController | null>(null);
 
   // Check API availability on mount
   useEffect(() => {
@@ -59,6 +62,11 @@ function App() {
     setCurrentPage(1);
     setFilters({});
     setTotalResults(0);
+    
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
   };
 
   const executeScholarSearch = useCallback(async (q: string, page: number = 1, searchFilters: SearchFilters = {}) => {
@@ -93,11 +101,20 @@ function App() {
       currentPhase: 'Initializing'
     });
 
+    // Abort previous request if any
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
       // Use real API if available, otherwise use simulated stream
       const stream = apiAvailable 
-        ? deepResearchStream(q, lang)
-        : simulateDeepResearchStream(q, lang);
+        ? deepResearchStream(q, lang, controller.signal)
+        : simulateDeepResearchStream(q, lang, controller.signal);
+      
       for await (const chunk of stream) {
         if (!chunk) continue;
         if (chunk.type === 'log') {
@@ -117,17 +134,31 @@ function App() {
           }));
         }
       }
-    } catch (error) {
-      console.error("Deep Research Failed", error);
+    } catch (error: any) {
+      if (error.name === 'AbortError') {
+        console.log('Research aborted');
+      } else {
+        console.error("Deep Research Failed", error);
+      }
       setResearchState(prev => ({ ...prev, isActive: false }));
+    } finally {
+      abortControllerRef.current = null;
     }
+  };
+
+  const handleStopResearch = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setResearchState(prev => ({ ...prev, isActive: false }));
   };
 
   const handleSearch = (e?: React.FormEvent, overrideMode?: AppMode) => {
     e?.preventDefault();
     if (!query.trim()) return;
 
-    const targetMode = overrideMode || 'scholar';
+    const targetMode = overrideMode || mode;
     setMode(targetMode);
     setCurrentPage(1);
 
@@ -209,24 +240,34 @@ function App() {
                  <Logo size="sm" />
               </div>
               
-              {/* Header Search Input */}
-              <form onSubmit={(e) => handleSearch(e)} className="relative w-full max-w-[600px]">
-                 <input 
-                   type="text" 
-                   value={query}
-                   onChange={(e) => setQuery(e.target.value)}
-                   className="w-full bg-[#F5F5F7] border-none rounded-lg py-1.5 pl-9 pr-8 text-[14px] text-[#1D1D1F] outline-none focus:ring-2 focus:ring-[#0071E3]/20 transition-all placeholder:text-[#86868B]"
-                   placeholder={mode === 'agent' ? (lang === 'en' ? "Deep Research..." : "深度研究...") : TEXTS[lang].searchPlaceholder}
-                 />
-                 <div className="absolute left-3 top-1/2 -translate-y-1/2 text-[#86868B]">
-                    <Search size={14} />
+              {/* Header Search Input - Only for Scholar Mode */}
+              {mode === 'scholar' && (
+                <form onSubmit={(e) => handleSearch(e)} className="relative w-full max-w-[600px]">
+                   <input 
+                     type="text" 
+                     value={query}
+                     onChange={(e) => setQuery(e.target.value)}
+                     className="w-full bg-[#F5F5F7] border-none rounded-lg py-1.5 pl-9 pr-8 text-[14px] text-[#1D1D1F] outline-none focus:ring-2 focus:ring-[#0071E3]/20 transition-all placeholder:text-[#86868B]"
+                     placeholder={TEXTS[lang].searchPlaceholder}
+                   />
+                   <div className="absolute left-3 top-1/2 -translate-y-1/2 text-[#86868B]">
+                      <Search size={14} />
+                   </div>
+                   {query && (
+                     <button type="button" onClick={() => setQuery('')} className="absolute inset-y-0 right-2 flex items-center text-[#86868B] hover:text-[#1D1D1F]">
+                       <X size={14} />
+                     </button>
+                   )}
+                </form>
+              )}
+              
+              {/* Deep Research Title in Header */}
+              {mode === 'agent' && (
+                 <div className="flex items-center gap-2 text-[#1D1D1F] font-medium">
+                    <Sparkles size={16} className="text-[#8B5CF6]" fill="currentColor" />
+                    <span>{searchedQuery}</span>
                  </div>
-                 {query && (
-                   <button type="button" onClick={() => setQuery('')} className="absolute inset-y-0 right-2 flex items-center text-[#86868B] hover:text-[#1D1D1F]">
-                     <X size={14} />
-                   </button>
-                 )}
-              </form>
+              )}
            </div>
 
            <div className="flex items-center gap-4 text-sm font-medium text-[#1D1D1F]">
@@ -250,52 +291,73 @@ function App() {
               
               {/* Main Search Container */}
               <div className="w-full mt-10 relative">
+                 {/* Mode Switcher */}
+                 <div className="flex justify-center gap-8 mb-8">
+                    <button 
+                       onClick={() => setMode('scholar')}
+                       className={`text-[17px] font-medium pb-2 border-b-2 transition-all ${
+                          mode === 'scholar' 
+                             ? 'text-[#1D1D1F] border-[#1D1D1F]' 
+                             : 'text-[#86868B] border-transparent hover:text-[#1D1D1F]'
+                       }`}
+                    >
+                       {lang === 'en' ? 'Search' : '普通搜索'}
+                    </button>
+                    <button 
+                       onClick={() => setMode('agent')}
+                       className={`text-[17px] font-medium pb-2 border-b-2 transition-all ${
+                          mode === 'agent' 
+                             ? 'text-[#1D1D1F] border-[#1D1D1F]' 
+                             : 'text-[#86868B] border-transparent hover:text-[#1D1D1F]'
+                       }`}
+                    >
+                       <div className="flex items-center gap-2">
+                          <Sparkles size={18} className={mode === 'agent' ? "text-[#8B5CF6]" : "text-[#86868B]"} />
+                          {lang === 'en' ? 'Deep Research' : '深度研究'}
+                       </div>
+                    </button>
+                 </div>
+
                  <div className="relative group">
                     <input 
                        type="text" 
                        value={query}
                        onChange={(e) => setQuery(e.target.value)}
                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') handleSearch(e, 'scholar');
+                          if (e.key === 'Enter') handleSearch(e);
                        }}
                        autoFocus
-                       className="w-full bg-white border border-[#D2D2D7] hover:border-[#86868B] focus:border-[#0071E3] rounded-full py-4 pl-12 pr-12 text-[17px] text-[#1D1D1F] outline-none shadow-sm hover:shadow-md focus:shadow-lg focus:ring-4 focus:ring-[#0071E3]/10 transition-all duration-200 placeholder:text-[#86868B]"
-                       placeholder={TEXTS[lang].searchPlaceholder}
+                       className={`w-full bg-white border hover:border-[#86868B] focus:border-[#0071E3] rounded-full py-4 pl-6 pr-16 text-[17px] text-[#1D1D1F] outline-none shadow-sm hover:shadow-md focus:shadow-lg focus:ring-4 focus:ring-[#0071E3]/10 transition-all duration-200 placeholder:text-[#86868B] ${
+                          mode === 'agent' ? 'border-[#8B5CF6] focus:border-[#8B5CF6] focus:ring-[#8B5CF6]/10' : 'border-[#D2D2D7]'
+                       }`}
+                       placeholder={mode === 'agent' ? (lang === 'en' ? "Enter a topic for deep research..." : "输入要研究的内容...") : TEXTS[lang].searchPlaceholder}
                     />
-                    <div className="absolute left-5 top-1/2 -translate-y-1/2 text-[#86868B]">
-                       <Search size={20} strokeWidth={2} />
-                    </div>
-                    {query && (
+                    
+                    {/* Right side actions */}
+                    <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-2">
+                       {query && (
+                          <button 
+                             onClick={() => setQuery('')}
+                             className="text-[#86868B] hover:text-[#1D1D1F] p-2 rounded-full hover:bg-[#F5F5F7] transition-colors"
+                          >
+                             <X size={18} strokeWidth={2.5} />
+                          </button>
+                       )}
+                       
                        <button 
-                          onClick={() => setQuery('')}
-                          className="absolute right-5 top-1/2 -translate-y-1/2 text-[#86868B] hover:text-[#1D1D1F] p-1 bg-[#F5F5F7] rounded-full hover:bg-[#E8E8ED] transition-colors"
+                          onClick={(e) => handleSearch(e)}
+                          className={`p-3 rounded-full transition-all transform active:scale-95 ${
+                             mode === 'agent' 
+                                ? 'bg-[#1D1D1F] text-[#8B5CF6] hover:bg-[#333336]' 
+                                : 'bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
+                          }`}
                        >
-                          <X size={14} strokeWidth={2.5} />
+                          {mode === 'agent' ? <Sparkles size={20} fill="currentColor" /> : <Search size={20} strokeWidth={2.5} />}
                        </button>
-                    )}
+                    </div>
                  </div>
 
-                 {/* Action Buttons - Apple Style (Pill + Soft Colors) */}
-                 <div className="flex justify-center gap-4 mt-8">
-                    {/* Scholar: Secondary (Light Gray) */}
-                    <button 
-                       onClick={(e) => handleSearch(e, 'scholar')}
-                       disabled={!query.trim()}
-                       className="bg-[#F5F5F7] hover:bg-[#E8E8ED] active:bg-[#D2D2D7] text-[#1D1D1F] px-8 py-3 rounded-full text-[15px] font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed transform active:scale-[0.98]"
-                    >
-                       {TEXTS[lang].searchButton}
-                    </button>
-                    
-                    {/* Deep Research: Primary (Black) */}
-                    <button 
-                       onClick={(e) => handleSearch(e, 'agent')}
-                       disabled={!query.trim()}
-                       className="bg-[#1D1D1F] hover:bg-[#333336] active:bg-black text-white px-8 py-3 rounded-full text-[15px] font-medium transition-all shadow-lg shadow-black/10 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed transform active:scale-[0.98]"
-                    >
-                       <Sparkles size={16} fill="currentColor" className="text-[#FFD60A]" /> 
-                       {lang === 'en' ? 'Deep Research' : '深度研究'}
-                    </button>
-                 </div>
+                 {/* Action Buttons - Removed as requested, integrated into search bar */}
               </div>
 
               <div className="mt-12">
@@ -417,7 +479,7 @@ function App() {
                    <DeepResearchView 
                       query={searchedQuery}
                       state={researchState}
-                      onStop={() => setResearchState(prev => ({ ...prev, isActive: false }))}
+                      onStop={handleStopResearch}
                       lang={lang}
                    />
                 )}

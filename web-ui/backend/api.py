@@ -394,13 +394,18 @@ async def deep_research_stream(request: DeepResearchRequest):
                 
                 # Use a queue to communicate between threads
                 event_queue: queue.Queue = queue.Queue()
+                stop_event = threading.Event()
                 
                 def run_workflow():
                     """Run the deep_scholar workflow in a separate thread"""
                     try:
                         for chunk in deep_scholar.run(query, session_id=session_id, stream=True):
+                            if stop_event.is_set():
+                                break
                             event_queue.put(("chunk", chunk))
-                        event_queue.put(("done", None))
+                        
+                        if not stop_event.is_set():
+                            event_queue.put(("done", None))
                     except Exception as e:
                         event_queue.put(("error", e))
                 
@@ -411,60 +416,81 @@ async def deep_research_stream(request: DeepResearchRequest):
                 current_member = None
                 report_content = []
                 
-                # Process events from the queue
-                while True:
-                    try:
-                        # Non-blocking get with timeout
-                        event_type, data = event_queue.get(timeout=0.1)
-                        
-                        if event_type == "done":
-                            break
-                        elif event_type == "error":
-                            raise data
-                        elif event_type == "chunk":
-                            chunk = data
+                try:
+                    # Process events from the queue
+                    while True:
+                        try:
+                            # Non-blocking get with timeout
+                            event_type, data = event_queue.get(timeout=0.1)
                             
-                            # Check for member delegation (MemberRunStarted event)
-                            if hasattr(chunk, 'event') and chunk.event == 'MemberRunStarted':
-                                if hasattr(chunk, 'member') and chunk.member:
-                                    member_name = getattr(chunk.member, 'name', None)
-                                    if member_name and member_name != current_member:
-                                        # Complete previous member
-                                        if current_member:
+                            if event_type == "done":
+                                break
+                            elif event_type == "error":
+                                raise data
+                            elif event_type == "chunk":
+                                chunk = data
+                                
+                                # Check for member delegation (RunStarted event)
+                                if hasattr(chunk, 'event') and chunk.event == 'RunStarted':
+                                    member_name = getattr(chunk, 'agent_name', None)
+                                    
+                                    if member_name:
+                                        # If switching FROM a sub-agent, mark it completed
+                                        if current_member and current_member != "DeepScholar" and member_name != current_member:
                                             yield emit_log(current_member, 
                                                 f'{get_agent_name(current_member)} 完成' if lang == "zh" else f'{current_member} completed', 
                                                 "COMPLETED")
                                             step_id += 1
                                         
-                                        # Start new member
+                                        # Update current member
                                         current_member = member_name
-                                        msg_map = {
-                                            "Searcher": ("正在检索学术论文...", "Searching academic papers..."),
-                                            "Analyst": ("正在分析论文内容...", "Analyzing paper content..."),
-                                            "Writer": ("正在撰写研究报告...", "Writing research report..."),
-                                            "Critic": ("正在评估质量...", "Evaluating quality..."),
-                                        }
-                                        msg = msg_map.get(member_name, (f"执行 {member_name}...", f"Running {member_name}..."))
-                                        yield emit_log(current_member, msg[0] if lang == "zh" else msg[1])
-                            
-                            # Check for tool calls
-                            if hasattr(chunk, 'tools') and chunk.tools:
-                                for tool in chunk.tools:
-                                    if hasattr(tool, 'name'):
-                                        tool_name = tool.name
-                                        yield emit_log(current_member or "DeepScholar",
+                                        
+                                        # If switching TO a sub-agent, emit RUNNING log
+                                        if current_member != "DeepScholar":
+                                            msg_map = {
+                                                "Searcher": ("正在检索学术论文...", "Searching academic papers..."),
+                                                "Analyst": ("正在分析论文内容...", "Analyzing paper content..."),
+                                                "Writer": ("正在撰写研究报告...", "Writing research report..."),
+                                                "Critic": ("正在评估质量...", "Evaluating quality..."),
+                                            }
+                                            msg = msg_map.get(current_member, (f"执行 {current_member}...", f"Running {current_member}..."))
+                                            yield emit_log(current_member, msg[0] if lang == "zh" else msg[1])
+                                        
+                                        # If Writer starts, clear previous report content (handling iterations)
+                                        if current_member == "Writer":
+                                            report_content = []
+                                
+                                # Check for tool calls
+                                if hasattr(chunk, 'event') and chunk.event == 'ToolCallStarted':
+                                    tool_name = None
+                                    if hasattr(chunk, 'tool') and hasattr(chunk.tool, 'name'):
+                                        tool_name = chunk.tool.name
+                                    elif hasattr(chunk, 'tool_name'):
+                                        tool_name = chunk.tool_name
+                                    
+                                    if tool_name and current_member and current_member != "DeepScholar":
+                                        yield emit_log(current_member,
                                             f'🔧 调用工具: {tool_name}' if lang == "zh" else f'🔧 Using tool: {tool_name}')
-                            
-                            # Collect content
-                            if hasattr(chunk, 'content') and chunk.content:
-                                content = str(chunk.content)
-                                if content.strip():
-                                    report_content.append(content)
-                    
-                    except queue.Empty:
-                        # No event yet, yield control back to event loop
-                        await asyncio.sleep(0.05)
-                        continue
+                                
+                                # Collect content
+                                if hasattr(chunk, 'content') and chunk.content:
+                                    # Only collect content from the Writer agent for the final report
+                                    # This prevents intermediate thoughts/logs from other agents appearing in the report
+                                    if current_member == "Writer":
+                                        content = str(chunk.content)
+                                        if content.strip():
+                                            report_content.append(content)
+                        
+                        except queue.Empty:
+                            # No event yet, yield control back to event loop
+                            await asyncio.sleep(0.05)
+                            continue
+                except asyncio.CancelledError:
+                    print("⚠️ Client disconnected, stopping workflow...")
+                    stop_event.set()
+                    raise
+                finally:
+                    stop_event.set()
                 
                 thread.join(timeout=5)
                 

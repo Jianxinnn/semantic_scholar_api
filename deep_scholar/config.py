@@ -16,7 +16,7 @@ class Config:
     
     # LLM Settings (OpenAI-Like)
     llm_base_url: str = os.getenv("LLM_BASE_URL", "https://apis.iflow.cn/v1/chat/completions")
-    llm_api_key: str = os.getenv("LLM_API_KEY", "sk-a24aff4b16a4742d0a983c263c8ca2d4")
+    llm_api_key: str = os.getenv("LLM_API_KEY", "sk-384339cb51abcee833436ee726834f05")
     llm_model: str = os.getenv("LLM_MODEL", "qwen3-coder-plus")
     
     # Semantic Scholar API

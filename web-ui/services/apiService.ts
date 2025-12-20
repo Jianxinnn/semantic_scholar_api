@@ -172,7 +172,8 @@ export interface StreamChunk {
  */
 export async function* deepResearchStream(
   query: string,
-  lang: 'en' | 'zh' = 'zh'
+  lang: 'en' | 'zh' = 'zh',
+  signal?: AbortSignal
 ): AsyncGenerator<StreamChunk | null, void, unknown> {
   const response = await fetch(`${API_BASE_URL}/api/research/stream`, {
     method: 'POST',
@@ -180,6 +181,7 @@ export async function* deepResearchStream(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ query, lang }),
+    signal,
   });
 
   if (!response.ok) {
@@ -234,7 +236,8 @@ export async function* deepResearchStream(
  */
 export async function* simulateDeepResearchStream(
   query: string,
-  lang: 'en' | 'zh'
+  lang: 'en' | 'zh',
+  signal?: AbortSignal
 ): AsyncGenerator<StreamChunk | null, void, unknown> {
   const steps = lang === 'en' ? [
     { name: "Orchestrator", msg: "Analyzing intent and decomposing query..." },
@@ -253,6 +256,10 @@ export async function* simulateDeepResearchStream(
   ];
 
   for (let i = 0; i < steps.length; i++) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
     const step = steps[i];
     
     // Emit "RUNNING" state
@@ -268,7 +275,19 @@ export async function* simulateDeepResearchStream(
     };
 
     // Simulate work time
-    await new Promise(r => setTimeout(r, 1500));
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(resolve, 1500);
+      if (signal) {
+        signal.addEventListener('abort', () => {
+          clearTimeout(timeout);
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      }
+    });
+
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
 
     // Emit "COMPLETED" state
     yield {
